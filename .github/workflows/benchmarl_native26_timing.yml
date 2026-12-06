@@ -27,7 +27,7 @@ jobs:
       SHA256_DEPS_MANIFEST: "78e03c3d91b4a77c3b2100e94f4a5c80564fa49c5f10a082fe40ed232a06cfc4"
       SHA256_OCI_VERIFY: "231cc40e1432b1f281203bc2b4eb7bf3a5f197af00457b20d697a113434c7763"
       SHA256_PREPARE: "f77f8209887b33c928e4b2f65203d4124298978cfad75539c1b2f8798df8a7bb"
-      SHA256_RUNNER: "41824a793cc6aaf96070b9a448cff2d8ab1a2bdbd07ec9ffb1f1694ebb096919"
+      SHA256_RUNNER: "f56471781d6bff8ebd8bb9153d025f6bee36c4a60337feb834ccbad3960b04e6"
 
     steps:
       - name: Verify public repo and standard GitHub-hosted Linux x64 CPU runner

@@ -149,17 +149,216 @@ def compute_horizon_projections(
 def _module_param_hash_and_finite(module: Any) -> tuple[str, bool]:
     h = hashlib.sha256()
     all_fin = True
+    n_hashed = 0
     for name, param in module.named_parameters():
+        if getattr(param, "is_meta", False):
+            continue
         arr = param.detach().cpu().contiguous().numpy()
         if not bool((arr == arr).all() and (abs(arr) < float("inf")).all()):
             all_fin = False
         h.update(name.encode("utf-8"))
         h.update(arr.tobytes())
+        n_hashed += 1
+    if n_hashed == 0:
+        all_fin = False
     return h.hexdigest(), all_fin
 
 
 class _GracefulTimingStop(Exception):
     """Raised cleanly after Iter 3 (idx=2) if Iter 2 > 45s so >=2 stationary iters complete within 180s."""
+
+
+class TimingTelemetryCallback:
+    """Top-level pickleable BenchMARL Callback implementation for offline timing telemetry.
+
+    Implements all 5 BenchMARL Callback hooks (`on_setup`, `on_batch_collected`, `on_train_step`,
+    `on_train_end`, `on_evaluation_end`) and excludes the live `experiment` back-reference during
+    `pickle.dump(self.callbacks, f)` in `Experiment._setup_name()` without altering live state.
+    """
+
+    def __init__(self, early_stop_iter2_sec: float = 45.0) -> None:
+        self.experiment: Any = None
+        self.early_stop_iter2_sec = float(early_stop_iter2_sec)
+        self.iter_records: list[dict[str, Any]] = []
+        self.eval_records: list[dict[str, Any]] = []
+        self.setup_telemetry: dict[str, Any] = {}
+        self.early_stopped_after_iter3 = False
+        self._cur_iter_start = 0.0
+        self._cur_collect_end = 0.0
+        self._cur_rec: dict[str, Any] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["experiment"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+
+    def on_setup(self) -> None:
+        import torch
+
+        exp = self.experiment
+        assert exp.continuous_actions is False
+        group = next(iter(exp.group_map.keys()))
+        n_agents = len(exp.group_map[group])
+        n_actions = int(exp.action_spec[group, "action"].space.n)
+        loss_mod = exp.losses[group]
+        init_loss_sha, init_loss_fin = _module_param_hash_and_finite(loss_mod)
+        # Verify live critic output spec and final linear width match coupled (n_actions * n_agents,)
+        q_mod = getattr(loss_mod, "qvalue_network", None)
+        q_spec_shape: list[int] | None = None
+        q_last_linear_out: int | None = None
+        if q_mod is not None:
+            try:
+                sub0 = q_mod[0]
+                leaf_spec = getattr(sub0, "output_leaf_spec", None)
+                if leaf_spec is not None and hasattr(leaf_spec, "shape"):
+                    q_spec_shape = [int(d) for d in leaf_spec.shape]
+                else:
+                    out_spec = getattr(sub0, "output_spec", None)
+                    if out_spec is not None and "action_value" in out_spec.keys():
+                        q_spec_shape = [int(d) for d in out_spec["action_value"].shape]
+            except Exception:
+                q_spec_shape = None
+            try:
+                linears = [m for m in q_mod.modules() if isinstance(m, torch.nn.Linear)]
+                if linears:
+                    q_last_linear_out = int(linears[-1].out_features)
+            except Exception:
+                q_last_linear_out = None
+        expected_width = n_agents * n_actions
+        coupled_width_verified = (
+            (q_spec_shape == [expected_width] if q_spec_shape is not None else False)
+            or (q_last_linear_out == expected_width if q_last_linear_out is not None else False)
+        )
+        if not coupled_width_verified:
+            raise RuntimeError(
+                f"Expected coupled critic width {expected_width}; got spec={q_spec_shape!r}, linear={q_last_linear_out!r}"
+            )
+        self.setup_telemetry.update({
+            "group": group,
+            "n_agents": n_agents,
+            "n_actions": n_actions,
+            "expected_coupled_critic_width": expected_width,
+            "q_spec_shape_probe": q_spec_shape,
+            "q_last_linear_out_features": q_last_linear_out,
+            "coupled_critic_width_verified": coupled_width_verified,
+            "off_policy_init_random_frames": int(exp.config.off_policy_init_random_frames),
+            "off_policy_collected_frames_per_batch": int(exp.config.off_policy_collected_frames_per_batch),
+            "off_policy_n_optimizer_steps": int(exp.config.off_policy_n_optimizer_steps),
+            "off_policy_train_batch_size": int(exp.config.off_policy_train_batch_size),
+            "off_policy_memory_size": int(exp.config.off_policy_memory_size),
+            "evaluation_interval": int(exp.config.evaluation_interval),
+            "evaluation_episodes": int(exp.config.evaluation_episodes),
+            "init_loss_module_param_sha256": init_loss_sha,
+            "init_loss_module_params_finite": init_loss_fin,
+            "mem_after_setup": _read_proc_mem_mib(),
+        })
+        self._cur_iter_start = time.monotonic()
+
+    def on_batch_collected(self, batch: Any) -> None:
+        t_now = time.monotonic()
+        exp = self.experiment
+        self._cur_collect_end = t_now
+        self._cur_rec = {
+            "iter_index_0based": int(exp.n_iters_performed),
+            "total_frames": int(exp.total_frames),
+            "collected_frames": int(batch.numel()),
+            "collection_s": round(t_now - self._cur_iter_start, 4),
+            "mem_after_collect": _read_proc_mem_mib(),
+        }
+
+    def on_train_step(self, batch: Any, group: str) -> Any:
+        return None
+
+    def on_train_end(self, training_td: Any, group: str) -> None:
+        import torch
+
+        t_now = time.monotonic()
+        exp = self.experiment
+        train_s = round(t_now - self._cur_collect_end, 4)
+        loss_stats: dict[str, Any] = {}
+        all_losses_finite = True
+        for key in training_td.keys(include_nested=True, leaves_only=True):
+            kname = "/".join(key) if isinstance(key, tuple) else str(key)
+            tens = training_td.get(key).detach().cpu().float().reshape(-1)
+            fin = bool(torch.isfinite(tens).all().item()) and tens.numel() > 0
+            if not fin:
+                all_losses_finite = False
+            loss_stats[kname] = {
+                "mean": _finite_or_none(tens.mean().item(), 6) if fin else None,
+                "min": _finite_or_none(tens.min().item(), 6) if fin else None,
+                "max": _finite_or_none(tens.max().item(), 6) if fin else None,
+                "count": int(tens.numel()),
+                "all_finite": fin,
+            }
+        for req_k in ("loss_actor", "loss_qvalue", "loss_alpha"):
+            if req_k not in loss_stats or not loss_stats[req_k]["all_finite"]:
+                all_losses_finite = False
+        loss_sha, loss_fin = _module_param_hash_and_finite(exp.losses[group])
+        iter_s = round(t_now - self._cur_iter_start, 4)
+        self._cur_rec.update({
+            "group": group,
+            "train_1000_updates_s": train_s,
+            "iter_collect_plus_train_s": iter_s,
+            "loss_stats": loss_stats,
+            "all_losses_finite": all_losses_finite,
+            "loss_module_params_finite": loss_fin,
+            "loss_module_param_sha256": loss_sha,
+            "mem_after_train": _read_proc_mem_mib(),
+        })
+        self.iter_records.append(self._cur_rec)
+        self._cur_iter_start = time.monotonic()
+
+        # Graceful early stop after Iter 3 (idx=2) if Iter 2 (idx=1) exceeded threshold (still yields >=2 stationary iters)
+        if (
+            int(exp.n_iters_performed) == 2
+            and len(self.iter_records) >= 3
+            and float(self.iter_records[1]["iter_collect_plus_train_s"]) > self.early_stop_iter2_sec
+        ):
+            self.early_stopped_after_iter3 = True
+            raise _GracefulTimingStop("Iter 2 exceeded early-stop threshold; stopping cleanly after Iter 3")
+
+    def on_evaluation_end(self, rollouts: list[Any]) -> None:
+        t_now = time.monotonic()
+        exp = self.experiment
+        eval_s = round(t_now - self._cur_iter_start, 4)
+        group = self.setup_telemetry["group"]
+        ep_rets: list[float | None] = []
+        ep_lens: list[int] = []
+        all_fin = len(rollouts) > 0
+        for r in rollouts:
+            rew = r.get(("next", group, "reward"), None)
+            if rew is None:
+                rew = r.get(("next", "reward"), None)
+            if rew is None:
+                rew = r.get((group, "reward"), None)
+            if rew is None:
+                all_fin = False
+                ep_rets.append(None)
+                ep_lens.append(0)
+                continue
+            # Sum over episode time axis, mean over agents
+            ep_r = float(rew.detach().cpu().float().sum(dim=0).mean().item())
+            c_r = _finite_or_none(ep_r, 6)
+            if c_r is None:
+                all_fin = False
+            ep_rets.append(c_r)
+            ep_lens.append(int(rew.shape[0]))
+        vals = [x for x in ep_rets if x is not None]
+        self.eval_records.append({
+            "iter_index_0based": int(exp.n_iters_performed),
+            "total_frames": int(exp.total_frames),
+            "n_eval_episodes": len(rollouts),
+            "eval_elapsed_s": eval_s,
+            "episode_returns": ep_rets,
+            "episode_lengths": ep_lens,
+            "mean_episode_return": _finite_or_none(sum(vals) / len(vals), 6) if all_fin and vals else None,
+            "returns_all_finite": all_fin,
+            "mem_after_eval": _read_proc_mem_mib(),
+        })
+        self._cur_iter_start = time.monotonic()
 
 
 def main() -> int:
@@ -233,7 +432,7 @@ def main() -> int:
     from benchmarl.algorithms import MasacConfig
     from benchmarl.algorithms.masac import Masac
     from benchmarl.environments import VmasTask
-    from benchmarl.experiment import Callback, Experiment, ExperimentConfig
+    from benchmarl.experiment import Experiment, ExperimentConfig
     from benchmarl.models.mlp import MlpConfig
 
     import_elapsed_s = round(time.monotonic() - t_imp0, 4)
@@ -275,175 +474,7 @@ def main() -> int:
     model_cfg = MlpConfig.get_from_yaml()
     critic_model_cfg = MlpConfig.get_from_yaml()
 
-    iter_records: list[dict[str, Any]] = []
-    eval_records: list[dict[str, Any]] = []
-    setup_telemetry: dict[str, Any] = {}
-    early_stopped_after_iter3 = False
-
-    class TimingTelemetryCallback(Callback):
-        def __init__(self) -> None:
-            super().__init__()
-            self._cur_iter_start = 0.0
-            self._cur_collect_end = 0.0
-            self._cur_rec: dict[str, Any] = {}
-
-        def on_setup(self) -> None:
-            exp = self.experiment
-            assert exp.continuous_actions is False
-            group = next(iter(exp.group_map.keys()))
-            n_agents = len(exp.group_map[group])
-            n_actions = int(exp.action_spec[group, "action"].space.n)
-            loss_mod = exp.losses[group]
-            init_loss_sha, init_loss_fin = _module_param_hash_and_finite(loss_mod)
-            # Verify live critic output spec and final linear width match coupled (n_actions * n_agents,)
-            q_mod = getattr(loss_mod, "qvalue_network", None)
-            q_spec_shape: list[int] | None = None
-            q_last_linear_out: int | None = None
-            if q_mod is not None:
-                try:
-                    sub0 = q_mod[0]
-                    leaf_spec = getattr(sub0, "output_leaf_spec", None)
-                    if leaf_spec is not None and hasattr(leaf_spec, "shape"):
-                        q_spec_shape = [int(d) for d in leaf_spec.shape]
-                    else:
-                        out_spec = getattr(sub0, "output_spec", None)
-                        if out_spec is not None and "action_value" in out_spec.keys():
-                            q_spec_shape = [int(d) for d in out_spec["action_value"].shape]
-                except Exception:
-                    q_spec_shape = None
-                try:
-                    linears = [m for m in q_mod.modules() if isinstance(m, torch.nn.Linear)]
-                    if linears:
-                        q_last_linear_out = int(linears[-1].out_features)
-                except Exception:
-                    q_last_linear_out = None
-            expected_width = n_agents * n_actions
-            coupled_width_verified = (
-                (q_spec_shape == [expected_width] if q_spec_shape is not None else False)
-                or (q_last_linear_out == expected_width if q_last_linear_out is not None else False)
-            )
-            if not coupled_width_verified:
-                raise RuntimeError(
-                    f"Expected coupled critic width {expected_width}; got spec={q_spec_shape!r}, linear={q_last_linear_out!r}"
-                )
-            setup_telemetry.update({
-                "group": group,
-                "n_agents": n_agents,
-                "n_actions": n_actions,
-                "expected_coupled_critic_width": expected_width,
-                "q_spec_shape_probe": q_spec_shape,
-                "q_last_linear_out_features": q_last_linear_out,
-                "coupled_critic_width_verified": coupled_width_verified,
-                "off_policy_init_random_frames": int(exp.config.off_policy_init_random_frames),
-                "off_policy_collected_frames_per_batch": int(exp.config.off_policy_collected_frames_per_batch),
-                "off_policy_n_optimizer_steps": int(exp.config.off_policy_n_optimizer_steps),
-                "off_policy_train_batch_size": int(exp.config.off_policy_train_batch_size),
-                "off_policy_memory_size": int(exp.config.off_policy_memory_size),
-                "evaluation_interval": int(exp.config.evaluation_interval),
-                "evaluation_episodes": int(exp.config.evaluation_episodes),
-                "init_loss_module_param_sha256": init_loss_sha,
-                "init_loss_module_params_finite": init_loss_fin,
-                "mem_after_setup": _read_proc_mem_mib(),
-            })
-            self._cur_iter_start = time.monotonic()
-
-        def on_batch_collected(self, batch: Any) -> None:
-            t_now = time.monotonic()
-            exp = self.experiment
-            self._cur_collect_end = t_now
-            self._cur_rec = {
-                "iter_index_0based": int(exp.n_iters_performed),
-                "total_frames": int(exp.total_frames),
-                "collected_frames": int(batch.numel()),
-                "collection_s": round(t_now - self._cur_iter_start, 4),
-                "mem_after_collect": _read_proc_mem_mib(),
-            }
-
-        def on_train_end(self, training_td: Any, group: str) -> None:
-            nonlocal early_stopped_after_iter3
-            t_now = time.monotonic()
-            exp = self.experiment
-            train_s = round(t_now - self._cur_collect_end, 4)
-            loss_stats: dict[str, Any] = {}
-            all_losses_finite = True
-            for key in training_td.keys(include_nested=True, leaves_only=True):
-                kname = "/".join(key) if isinstance(key, tuple) else str(key)
-                tens = training_td.get(key).detach().cpu().float().reshape(-1)
-                fin = bool(torch.isfinite(tens).all().item()) and tens.numel() > 0
-                if not fin:
-                    all_losses_finite = False
-                loss_stats[kname] = {
-                    "mean": _finite_or_none(tens.mean().item(), 6) if fin else None,
-                    "min": _finite_or_none(tens.min().item(), 6) if fin else None,
-                    "max": _finite_or_none(tens.max().item(), 6) if fin else None,
-                    "count": int(tens.numel()),
-                    "all_finite": fin,
-                }
-            for req_k in ("loss_actor", "loss_qvalue", "loss_alpha"):
-                if req_k not in loss_stats or not loss_stats[req_k]["all_finite"]:
-                    all_losses_finite = False
-            loss_sha, loss_fin = _module_param_hash_and_finite(exp.losses[group])
-            iter_s = round(t_now - self._cur_iter_start, 4)
-            self._cur_rec.update({
-                "group": group,
-                "train_1000_updates_s": train_s,
-                "iter_collect_plus_train_s": iter_s,
-                "loss_stats": loss_stats,
-                "all_losses_finite": all_losses_finite,
-                "loss_module_params_finite": loss_fin,
-                "loss_module_param_sha256": loss_sha,
-                "mem_after_train": _read_proc_mem_mib(),
-            })
-            iter_records.append(self._cur_rec)
-            self._cur_iter_start = time.monotonic()
-
-            # Graceful early stop after Iter 3 (idx=2) if Iter 2 (idx=1) exceeded threshold (still yields >=2 stationary iters)
-            if (
-                int(exp.n_iters_performed) == 2
-                and len(iter_records) >= 3
-                and float(iter_records[1]["iter_collect_plus_train_s"]) > float(args.early_stop_iter2_sec)
-            ):
-                early_stopped_after_iter3 = True
-                raise _GracefulTimingStop("Iter 2 exceeded early-stop threshold; stopping cleanly after Iter 3")
-
-        def on_evaluation_end(self, rollouts: list[Any]) -> None:
-            t_now = time.monotonic()
-            exp = self.experiment
-            eval_s = round(t_now - self._cur_iter_start, 4)
-            group = setup_telemetry["group"]
-            ep_rets: list[float | None] = []
-            ep_lens: list[int] = []
-            all_fin = len(rollouts) > 0
-            for r in rollouts:
-                rew = r.get(("next", group, "reward"), None)
-                if rew is None:
-                    rew = r.get((group, "reward"), None)
-                if rew is None:
-                    all_fin = False
-                    ep_rets.append(None)
-                    ep_lens.append(0)
-                    continue
-                # Sum over episode time axis, mean over agents
-                ep_r = float(rew.detach().cpu().float().sum(dim=0).mean().item())
-                c_r = _finite_or_none(ep_r, 6)
-                if c_r is None:
-                    all_fin = False
-                ep_rets.append(c_r)
-                ep_lens.append(int(rew.shape[0]))
-            vals = [x for x in ep_rets if x is not None]
-            eval_records.append({
-                "iter_index_0based": int(exp.n_iters_performed),
-                "total_frames": int(exp.total_frames),
-                "n_eval_episodes": len(rollouts),
-                "eval_elapsed_s": eval_s,
-                "episode_returns": ep_rets,
-                "episode_lengths": ep_lens,
-                "mean_episode_return": _finite_or_none(sum(vals) / len(vals), 6) if all_fin and vals else None,
-                "returns_all_finite": all_fin,
-                "mem_after_eval": _read_proc_mem_mib(),
-            })
-            self._cur_iter_start = time.monotonic()
-
+    cb = TimingTelemetryCallback(early_stop_iter2_sec=float(args.early_stop_iter2_sec))
     exp = Experiment(
         task=task,
         algorithm_config=algo_cfg,
@@ -451,7 +482,7 @@ def main() -> int:
         critic_model_config=critic_model_cfg,
         seed=int(args.seed),
         config=exp_cfg,
-        callbacks=[TimingTelemetryCallback()],
+        callbacks=[cb],
     )
 
     phase_box[0] = "train"
@@ -459,12 +490,16 @@ def main() -> int:
     try:
         exp.run()
     except _GracefulTimingStop:
-        try:
-            exp.close()
-        except Exception:
-            pass
+        pass  # Experiment.run() already invokes self.close() before re-raising
     run_elapsed_s = round(time.monotonic() - t_run0, 3)
     phase_box[0] = "postprocess"
+
+    iter_records = cb.iter_records
+    eval_records = cb.eval_records
+    setup_telemetry = cb.setup_telemetry
+    early_stopped_after_iter3 = cb.early_stopped_after_iter3
+    native_config_pkl_exists = (Path(exp.folder_name) / "config.pkl").is_file()
+    native_marl_eval_json_exists = (Path(exp.folder_name) / f"{exp.name}.json").is_file()
 
     stationary_records = iter_records[1:]  # Iters 2..4 (0-indexed 1..3) exclude Iter 0 cold start & eval
     stationary_times = [float(r["iter_collect_plus_train_s"]) for r in stationary_records]
@@ -494,7 +529,15 @@ def main() -> int:
     rss_le_cap = peak_hwm is not None and peak_hwm <= float(args.rss_cap_mib)
     warnings_ok = len(sci_w) == 0
 
-    passed = bool(all_finite and weights_changed and rss_le_cap and warnings_ok and len(stationary_times) >= 2)
+    passed = bool(
+        all_finite
+        and weights_changed
+        and rss_le_cap
+        and warnings_ok
+        and len(stationary_times) >= 2
+        and native_config_pkl_exists
+        and native_marl_eval_json_exists
+    )
     result = {
         "schema_version": "benchmarl_native26_timing_result_v1",
         "status": "PASS_TIMING_PROBE_ONLY" if passed else "FAIL_TIMING_PROBE",
@@ -517,6 +560,8 @@ def main() -> int:
             "masac_sha256": sha256_file(masac_origin),
         },
         "setup_telemetry": setup_telemetry,
+        "native_config_pkl_exists": native_config_pkl_exists,
+        "native_marl_eval_json_exists": native_marl_eval_json_exists,
         "iterations_completed": len(iter_records),
         "iter_records": iter_records,
         "eval_records": eval_records,
