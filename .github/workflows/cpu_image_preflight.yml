@@ -1,0 +1,587 @@
+name: Phase 1 CPU Shared-Image Preflight
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-image-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Official CPU Image Pull & Offline Torch 2.4 Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EXPECTED_INDEX_REF: ghcr.io/yhyayi/autorlbench:vllm0.6.3-torch2.4.0-flashattn2.6.3-cu121-py3.10@sha256:f5dbe597c6dad59dcbdee5e363e645f96656f9bea94641f3438f8b2f639c5b3d
+      EXPECTED_INDEX_DIGEST: sha256:f5dbe597c6dad59dcbdee5e363e645f96656f9bea94641f3438f8b2f639c5b3d
+      EXPECTED_CHILD_DIGEST: sha256:90d379995ddf0f2e87f1068e4916d2b3119c8ed68ab8ef61212f28ee3b96fc72
+      EXPECTED_CONFIG_DIGEST: sha256:ca398a1c796852ae1ee3418ee4032189d3f5277674296ab11312406aaa522ba8
+      EXPECTED_LAYER_COUNT: "17"
+      EXPECTED_COMPRESSED_BYTES: "9400564955"
+      MIN_DOCKER_AVAIL_BYTES: "40802189312"
+      PULL_TIMEOUT_S: "1200"
+      PROBE_TIMEOUT_S: "180"
+      CONTAINER_NAME: autorlbench-phase1-preflight
+
+    steps:
+      - name: Verify public repo and standard GitHub-hosted Linux x64 runner
+        id: host_guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] || [ "${RUNNER_OS:-}" != "Linux" ]; then
+            echo "FAIL: must run exclusively on a GitHub-hosted Linux runner" >&2
+            exit 1
+          fi
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "FAIL: expected x86_64 runner, got $(uname -m)" >&2
+            exit 1
+          fi
+          if [ ! -d /home/runner ]; then
+            echo "FAIL: expected /home/runner on ephemeral GitHub-hosted runner" >&2
+            exit 1
+          fi
+          if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+            echo "FAIL: unexpected GPU detected on CPU-only preflight runner" >&2
+            exit 1
+          fi
+
+          # Fail-closed unauthenticated check: private repos return 404 without a token.
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = f"https://api.github.com/repos/{repo}"
+          req = urllib.request.Request(
+              url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "autorlbench-phase1-preflight/1.0",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              if resp.status != 200:
+                  raise SystemExit(f"FAIL: unauthenticated repo check returned HTTP {resp.status}")
+              meta = json.loads(resp.read().decode("utf-8"))
+          if meta.get("private") is not False or meta.get("visibility") != "public":
+              raise SystemExit(
+                  f"FAIL: repository must be public (private={meta.get('private')!r}, visibility={meta.get('visibility')!r})"
+              )
+
+          docker_root = subprocess.check_output(
+              ["docker", "info", "--format", "{{.DockerRootDir}}"], text=True
+          ).strip() or "/var/lib/docker"
+          docker_driver = subprocess.check_output(
+              ["docker", "info", "--format", "{{.Driver}}"], text=True
+          ).strip()
+          docker_ver = subprocess.check_output(
+              ["docker", "version", "--format", "{{.Server.Version}}"], text=True
+          ).strip()
+          df_before = int(
+              subprocess.check_output(
+                  ["sudo", "df", "-B1", "--output=avail", docker_root], text=True
+              ).strip().splitlines()[-1]
+          )
+          with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+              mem_total = next(
+                  int(line.split()[1]) * 1024
+                  for line in mf
+                  if line.startswith("MemTotal:")
+              )
+          cpus = int(subprocess.check_output(["nproc"], text=True).strip())
+
+          out = {
+              "repo": repo,
+              "visibility": meta["visibility"],
+              "runner_os": os.environ["RUNNER_OS"],
+              "runner_arch": os.uname().machine,
+              "runner_env": os.environ["RUNNER_ENVIRONMENT"],
+              "host_cpus": cpus,
+              "host_mem_total_bytes": mem_total,
+              "docker_server_version": docker_ver,
+              "docker_driver": docker_driver,
+              "docker_root": docker_root,
+              "docker_avail_before_cleanup_bytes": df_before,
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "host_before.json"), "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2, sort_keys=True)
+          print(json.dumps(out, indent=2, sort_keys=True))
+          PY
+
+      - name: Reclaim ephemeral runner disk via hardcoded SDK allowlist and enforce >=38 GiB gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Double safety guard: NEVER allow execution outside an ephemeral GitHub-hosted Linux runner.
+          if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] || [ "${RUNNER_OS:-}" != "Linux" ] || [ ! -d /home/runner ]; then
+            echo "FAIL: refusing runner SDK cleanup outside ephemeral GitHub-hosted Linux runner" >&2
+            exit 1
+          fi
+
+          T0=$(date +%s)
+          # Hardcoded literal allowlist ONLY (never variables; never touches docker, python3, node, git, or /home/runner).
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost
+          T1=$(date +%s)
+          CLEANUP_S=$((T1 - T0))
+
+          DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
+          AVAIL_BYTES=$(sudo df -B1 --output=avail "$DOCKER_ROOT" | tail -n 1 | tr -d '[:space:]')
+          sudo df -h / "$DOCKER_ROOT" /mnt 2>/dev/null || sudo df -h / "$DOCKER_ROOT"
+
+          python3 - "$CLEANUP_S" "$DOCKER_ROOT" "$AVAIL_BYTES" "$MIN_DOCKER_AVAIL_BYTES" <<'PY'
+          import json, os, sys
+          cleanup_s = int(sys.argv[1])
+          docker_root = sys.argv[2]
+          avail = int(sys.argv[3])
+          min_req = int(sys.argv[4])
+          rec = {
+              "cleanup_elapsed_s": cleanup_s,
+              "docker_root": docker_root,
+              "docker_avail_after_cleanup_bytes": avail,
+              "docker_avail_after_cleanup_gib": round(avail / (1024**3), 3),
+              "min_required_bytes": min_req,
+              "min_required_gib": round(min_req / (1024**3), 3),
+              "disk_gate_pass": avail >= min_req,
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "disk_after_cleanup.json"), "w", encoding="utf-8") as f:
+              json.dump(rec, f, indent=2, sort_keys=True)
+          print(json.dumps(rec, indent=2, sort_keys=True))
+          if avail < min_req:
+              raise SystemExit(f"FAIL: insufficient Docker storage headroom ({avail} < {min_req} bytes)")
+          PY
+
+      - name: Verify GHCR OCI manifest chain (index -> amd64 child -> config) before pull
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, time, urllib.error, urllib.parse, urllib.request
+
+          t0 = time.monotonic()
+          exp_idx = os.environ["EXPECTED_INDEX_DIGEST"]
+          exp_child = os.environ["EXPECTED_CHILD_DIGEST"]
+          exp_cfg = os.environ["EXPECTED_CONFIG_DIGEST"]
+          exp_layers = int(os.environ["EXPECTED_LAYER_COUNT"])
+          exp_bytes = int(os.environ["EXPECTED_COMPRESSED_BYTES"])
+
+          ACCEPT_INDEX = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+          ACCEPT_MANIFEST = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+          class _NoCrossHostAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None and (
+                      urllib.parse.urlparse(req.full_url).netloc.lower()
+                      != urllib.parse.urlparse(newurl).netloc.lower()
+                  ):
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for hkey in list(hdr_map.keys()):
+                              if hkey.lower() == "authorization":
+                                  hdr_map.pop(hkey, None)
+                  return new_req
+
+          opener = urllib.request.build_opener(_NoCrossHostAuthRedirect())
+
+          def get_anon_token(www_auth: str) -> str:
+              realm = re.search(r'realm="([^"]+)"', www_auth).group(1)
+              svc = re.search(r'service="([^"]+)"', www_auth)
+              scope = re.search(r'scope="([^"]+)"', www_auth)
+              params = []
+              if svc:
+                  params.append("service=" + urllib.parse.quote(svc.group(1), safe=""))
+              if scope:
+                  params.append("scope=" + urllib.parse.quote(scope.group(1), safe=":"))
+              url = realm + ("?" + "&".join(params) if params else "")
+              with opener.open(urllib.request.Request(url, headers={"User-Agent": "preflight/1.0"}), timeout=20) as r:
+                  data = json.loads(r.read(262144).decode("utf-8"))
+              tok = data.get("token") or data.get("access_token")
+              if not tok:
+                  raise SystemExit("FAIL: empty anonymous GHCR token")
+              return tok
+
+          def oci_get(url: str, accept: str, tok: str | None = None):
+              hdrs = {"Accept": accept, "User-Agent": "preflight/1.0"}
+              if tok:
+                  hdrs["Authorization"] = "Bearer " + tok
+              try:
+                  with opener.open(urllib.request.Request(url, headers=hdrs), timeout=25) as r:
+                      raw = r.read(1048576)
+                      lower_hdrs = {k.lower(): v for k, v in r.headers.items()}
+                      return raw, lower_hdrs, json.loads(raw.decode("utf-8")), tok
+              except urllib.error.HTTPError as e:
+                  e_hdrs = {k.lower(): v for k, v in e.headers.items()}
+                  if e.code == 401 and tok is None and "www-authenticate" in e_hdrs:
+                      tok = get_anon_token(e_hdrs["www-authenticate"])
+                      return oci_get(url, accept, tok=tok)
+                  raise
+
+          base = "https://ghcr.io/v2/yhyayi/autorlbench"
+          _, ih, idx, tok = oci_get(f"{base}/manifests/{exp_idx}", ACCEPT_INDEX)
+          idx_dg = ih.get("docker-content-digest")
+          if idx_dg != exp_idx:
+              raise SystemExit(f"FAIL: index digest mismatch: {idx_dg!r} != {exp_idx!r}")
+
+          amd64 = [
+              m for m in idx.get("manifests", [])
+              if (m.get("platform") or {}).get("os") == "linux"
+              and (m.get("platform") or {}).get("architecture") == "amd64"
+          ]
+          if len(amd64) != 1 or amd64[0].get("digest") != exp_child:
+              raise SystemExit(f"FAIL: amd64 child digest mismatch: {amd64!r}")
+
+          _, ch, child, tok = oci_get(f"{base}/manifests/{exp_child}", ACCEPT_MANIFEST, tok=tok)
+          ch_dg = ch.get("docker-content-digest")
+          if ch_dg != exp_child:
+              raise SystemExit(f"FAIL: child digest mismatch: {ch_dg!r} != {exp_child!r}")
+          cfg_dg = (child.get("config") or {}).get("digest")
+          if cfg_dg != exp_cfg:
+              raise SystemExit(f"FAIL: config digest mismatch: {cfg_dg!r} != {exp_cfg!r}")
+          layers = child.get("layers", [])
+          comp_bytes = sum(int(l.get("size", 0)) for l in layers)
+          if len(layers) != exp_layers or comp_bytes != exp_bytes:
+              raise SystemExit(f"FAIL: layer count/size mismatch: {len(layers)} / {comp_bytes}")
+
+          cfg_raw, _, cfg_json, _ = oci_get(f"{base}/blobs/{exp_cfg}", "application/vnd.oci.image.config.v1+json", tok=tok)
+          actual_cfg_sha = "sha256:" + hashlib.sha256(cfg_raw).hexdigest()
+          if actual_cfg_sha != exp_cfg:
+              raise SystemExit(f"FAIL: config blob sha256 mismatch: {actual_cfg_sha!r} != {exp_cfg!r}")
+          diff_ids = (cfg_json.get("rootfs") or {}).get("diff_ids") or []
+          if cfg_json.get("os") != "linux" or cfg_json.get("architecture") != "amd64" or len(diff_ids) != exp_layers:
+              raise SystemExit("FAIL: config os/arch/diff_ids mismatch")
+
+          out = {
+              "metadata_check_elapsed_s": round(time.monotonic() - t0, 3),
+              "index_digest": idx_dg,
+              "amd64_child_digest": ch_dg,
+              "config_digest": cfg_dg,
+              "layer_count": len(layers),
+              "compressed_bytes": comp_bytes,
+              "expected_diff_ids": diff_ids,
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "oci_provenance.json"), "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2, sort_keys=True)
+          print(json.dumps({k: v for k, v in out.items() if k != "expected_diff_ids"}, indent=2, sort_keys=True))
+          PY
+
+      - name: Bounded pull of canonical pinned image and fail-closed local provenance check
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          timeout --signal=TERM --kill-after=30 "$PULL_TIMEOUT_S" \
+            docker pull --platform linux/amd64 "$EXPECTED_INDEX_REF"
+          T1=$(date +%s)
+          PULL_S=$((T1 - T0))
+
+          DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
+          AVAIL_AFTER_PULL=$(sudo df -B1 --output=avail "$DOCKER_ROOT" | tail -n 1 | tr -d '[:space:]')
+          docker image inspect --format '{{json .}}' "$EXPECTED_INDEX_REF" > "$RUNNER_TEMP/image_inspect.json"
+
+          python3 - "$PULL_S" "$AVAIL_AFTER_PULL" <<'PY'
+          import json, os, sys
+
+          pull_s = int(sys.argv[1])
+          avail_after = int(sys.argv[2])
+          prov = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "oci_provenance.json"), encoding="utf-8"))
+          info = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "image_inspect.json"), encoding="utf-8"))
+
+          exp_idx = os.environ["EXPECTED_INDEX_DIGEST"]
+          exp_child = os.environ["EXPECTED_CHILD_DIGEST"]
+          exp_cfg = os.environ["EXPECTED_CONFIG_DIGEST"]
+
+          if info.get("Os") != "linux" or info.get("Architecture") != "amd64":
+              raise SystemExit(f"FAIL: pulled Os/Arch mismatch: {info.get('Os')}/{info.get('Architecture')}")
+          repo_digests = info.get("RepoDigests") or []
+          if not any(exp_idx in rd for rd in repo_digests):
+              raise SystemExit(f"FAIL: RepoDigests missing expected index digest: {repo_digests!r}")
+          img_id = info.get("Id")
+          if img_id not in {exp_cfg, exp_idx, exp_child}:
+              raise SystemExit(f"FAIL: unexpected local image Id {img_id!r}")
+          rootfs_layers = (info.get("RootFS") or {}).get("Layers") or []
+          if rootfs_layers != prov["expected_diff_ids"]:
+              raise SystemExit(
+                  f"FAIL: local RootFS.Layers ({len(rootfs_layers)}) did not match verified config diff_ids ({len(prov['expected_diff_ids'])})"
+              )
+
+          rec = {
+              "pull_elapsed_s": pull_s,
+              "local_image_id": img_id,
+              "local_image_id_equals_config_digest": img_id == exp_cfg,
+              "repo_digests": repo_digests,
+              "os": info.get("Os"),
+              "architecture": info.get("Architecture"),
+              "unpacked_size_bytes": info.get("Size"),
+              "unpacked_size_gib": round(int(info.get("Size", 0)) / (1024**3), 3),
+              "rootfs_diff_ids_exact_match": True,
+              "rootfs_layer_count": len(rootfs_layers),
+              "docker_avail_after_pull_bytes": avail_after,
+              "docker_avail_after_pull_gib": round(avail_after / (1024**3), 3),
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "pull_verified.json"), "w", encoding="utf-8") as f:
+              json.dump(rec, f, indent=2, sort_keys=True)
+          print(json.dumps(rec, indent=2, sort_keys=True))
+          PY
+
+      - name: Run offline minimal Torch 2.4 CPU probe inside exact pinned image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/probe_torch_cpu.py"
+          """Minimal offline CPU Torch 2.4.0 preflight probe for official AutoRLBench image.
+
+          Generic infrastructure smoke ONLY:
+          - Zero pip installs, zero network access, zero RL training or task data.
+          - Prints compact JSON summary to stdout; never dumps environment variables or secrets.
+          """
+          from __future__ import annotations
+
+          import hashlib
+          import importlib.metadata
+          import json
+          import math
+          import os
+          import platform
+          import shutil
+          import sys
+          import time
+
+
+          def _weights_sha256(model) -> str:
+              h = hashlib.sha256()
+              for p in model.parameters():
+                  h.update(p.detach().cpu().contiguous().numpy().tobytes())
+              return h.hexdigest()
+
+
+          def _cpu_isa_flags() -> dict[str, bool]:
+              flags: set[str] = set()
+              try:
+                  with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                      for line in f:
+                          if line.startswith("flags"):
+                              _, val = line.split(":", 1)
+                              flags.update(val.strip().split())
+                              break
+              except OSError:
+                  pass
+              return {
+                  "sse4_2": "sse4_2" in flags,
+                  "avx": "avx" in flags,
+                  "avx2": "avx2" in flags,
+                  "avx512f": "avx512f" in flags,
+              }
+
+
+          def _vm_hwm() -> str | None:
+              try:
+                  with open("/proc/self/status", "r", encoding="utf-8", errors="ignore") as f:
+                      for line in f:
+                          if line.startswith("VmHWM:"):
+                              return line.strip()
+              except OSError:
+                  pass
+              return None
+
+
+          def main() -> None:
+              if platform.system() != "Linux":
+                  raise SystemExit(f"FAIL: expected Linux, got {platform.system()!r}")
+              if platform.machine() != "x86_64":
+                  raise SystemExit(f"FAIL: expected x86_64, got {platform.machine()!r}")
+              if sys.version_info[:2] != (3, 10):
+                  raise SystemExit(f"FAIL: expected Python 3.10, got {sys.version.split()[0]!r}")
+
+              t0 = time.perf_counter()
+              import torch  # noqa: PLC0415
+
+              import_s = time.perf_counter() - t0
+              if not torch.__version__.startswith("2.4.0"):
+                  raise SystemExit(f"FAIL: expected torch 2.4.0*, got {torch.__version__!r}")
+              if torch.cuda.is_available():
+                  raise SystemExit("FAIL: expected CPU-only container (cuda_available=False)")
+
+              torch.set_num_threads(4)
+              torch.manual_seed(0)
+
+              t1 = time.perf_counter()
+              a = torch.randn(128, 128, dtype=torch.float32)
+              b = torch.randn(128, 128, dtype=torch.float32)
+              matmul_checksum = float((a @ b).sum().item())
+              matmul_128_s = time.perf_counter() - t1
+              if not math.isfinite(matmul_checksum):
+                  raise SystemExit(f"FAIL: non-finite matmul checksum {matmul_checksum!r}")
+
+              net = torch.nn.Sequential(
+                  torch.nn.Linear(16, 64),
+                  torch.nn.Tanh(),
+                  torch.nn.Linear(64, 4),
+              )
+              opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+              init_weight_sha256 = _weights_sha256(net)
+
+              x = torch.randn(32, 16, dtype=torch.float32)
+              target = torch.zeros(32, 4, dtype=torch.float32)
+              losses: list[float] = []
+              grad_norms: list[float] = []
+
+              t2 = time.perf_counter()
+              for _ in range(3):
+                  opt.zero_grad(set_to_none=True)
+                  mu = net(x)
+                  dist = torch.distributions.Normal(mu, torch.ones_like(mu))
+                  loss = (-dist.log_prob(target)).mean()
+                  loss.backward()
+                  sq_norm = 0.0
+                  for p in net.parameters():
+                      if p.grad is None or not torch.isfinite(p.grad).all():
+                          raise SystemExit("FAIL: missing or non-finite gradient")
+                      sq_norm += float(p.grad.detach().pow(2).sum().item())
+                  grad_norm = math.sqrt(sq_norm)
+                  opt.step()
+                  for p in net.parameters():
+                      if not torch.isfinite(p.detach()).all():
+                          raise SystemExit("FAIL: non-finite updated weight")
+                  loss_val = float(loss.item())
+                  if not (math.isfinite(loss_val) and math.isfinite(grad_norm)):
+                      raise SystemExit("FAIL: non-finite loss or grad_norm")
+                  losses.append(round(loss_val, 6))
+                  grad_norms.append(round(grad_norm, 6))
+              mlp_3step_s = time.perf_counter() - t2
+
+              final_weight_sha256 = _weights_sha256(net)
+              weights_changed = final_weight_sha256 != init_weight_sha256
+              if not weights_changed:
+                  raise SystemExit("FAIL: MLP weights did not change after 3 Adam steps")
+
+              pkg_versions: dict[str, str | None] = {}
+              for pkg in ("torch", "numpy", "scipy", "ray", "gymnasium", "vllm", "transformers"):
+                  try:
+                      pkg_versions[pkg] = importlib.metadata.version(pkg)
+                  except importlib.metadata.PackageNotFoundError:
+                      pkg_versions[pkg] = None
+
+              shm_total_bytes = None
+              if os.path.isdir("/dev/shm"):
+                  shm_total_bytes = shutil.disk_usage("/dev/shm").total
+
+              report = {
+                  "probe_kind": "generic_offline_torch_cpu_smoke_only",
+                  "os": platform.system(),
+                  "arch": platform.machine(),
+                  "python": sys.version.split()[0],
+                  "torch": torch.__version__,
+                  "torch_cuda_build": torch.version.cuda,
+                  "cuda_available": torch.cuda.is_available(),
+                  "torch_num_threads": torch.get_num_threads(),
+                  "cpu_isa_flags": _cpu_isa_flags(),
+                  "dev_shm_total_bytes": shm_total_bytes,
+                  "import_s": round(import_s, 4),
+                  "matmul_128_s": round(matmul_128_s, 4),
+                  "matmul_checksum": round(matmul_checksum, 4),
+                  "mlp_3step_s": round(mlp_3step_s, 4),
+                  "losses": losses,
+                  "grad_norms": grad_norms,
+                  "all_finite": True,
+                  "init_weight_sha256": init_weight_sha256,
+                  "final_weight_sha256": final_weight_sha256,
+                  "weights_changed": weights_changed,
+                  "vm_hwm": _vm_hwm(),
+                  "baked_packages": pkg_versions,
+              }
+              print(json.dumps(report, indent=2, sort_keys=True))
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          chmod 0644 "$RUNNER_TEMP/probe_torch_cpu.py"
+
+          T0=$(date +%s)
+          timeout --signal=TERM --kill-after=15 "$PROBE_TIMEOUT_S" \
+            docker run --rm \
+              --name "$CONTAINER_NAME" \
+              --platform linux/amd64 \
+              --network=none \
+              --cpus=4 \
+              --memory=4g \
+              -e OMP_NUM_THREADS=4 \
+              -e MKL_NUM_THREADS=4 \
+              -e OPENBLAS_NUM_THREADS=4 \
+              -e NUMEXPR_NUM_THREADS=4 \
+              -v "$RUNNER_TEMP/probe_torch_cpu.py:/tmp/probe_torch_cpu.py:ro" \
+              --entrypoint python3 \
+              "$EXPECTED_INDEX_REF" \
+              /tmp/probe_torch_cpu.py > "$RUNNER_TEMP/torch_probe.json"
+          T1=$(date +%s)
+          PROBE_S=$((T1 - T0))
+
+          python3 - "$PROBE_S" <<'PY'
+          import datetime, json, os, sys
+
+          probe_s = int(sys.argv[1])
+          tmp = os.environ["RUNNER_TEMP"]
+          host_before = json.load(open(os.path.join(tmp, "host_before.json"), encoding="utf-8"))
+          disk_after = json.load(open(os.path.join(tmp, "disk_after_cleanup.json"), encoding="utf-8"))
+          oci_prov = json.load(open(os.path.join(tmp, "oci_provenance.json"), encoding="utf-8"))
+          pull_ver = json.load(open(os.path.join(tmp, "pull_verified.json"), encoding="utf-8"))
+          torch_probe = json.load(open(os.path.join(tmp, "torch_probe.json"), encoding="utf-8"))
+
+          if not (torch_probe.get("all_finite") is True and torch_probe.get("weights_changed") is True):
+              raise SystemExit("FAIL: torch probe finiteness or weight-change assertion failed")
+
+          summary = {
+              "schema_version": "phase1_public_actions_cpu_preflight_receipt_v1",
+              "completed_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "status": "PASS_PHASE1_PUBLIC_ACTIONS_EXACT_IMAGE_CPU_PREFLIGHT",
+              "host": host_before,
+              "disk_cleanup": disk_after,
+              "provenance": {
+                  "index_digest": oci_prov["index_digest"],
+                  "amd64_child_digest": oci_prov["amd64_child_digest"],
+                  "config_digest": oci_prov["config_digest"],
+                  "layer_count": oci_prov["layer_count"],
+                  "compressed_bytes": oci_prov["compressed_bytes"],
+                  "pull_verified": pull_ver,
+              },
+              "probe_wall_s": probe_s,
+              "torch_probe": torch_probe,
+          }
+          payload = json.dumps(summary, indent=2, sort_keys=True)
+          print("=== PHASE1_PREFLIGHT_SUMMARY_JSON_BEGIN ===")
+          print(payload)
+          print("=== PHASE1_PREFLIGHT_SUMMARY_JSON_END ===")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write("### Phase 1 CPU Shared-Image Preflight Receipt\n\n```json\n")
+                  sf.write(payload)
+                  sf.write("\n```\n")
+          PY
+
+      - name: Cleanup ephemeral container and temporary files
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          timeout 20 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/probe_torch_cpu.py" \
+                "$RUNNER_TEMP/host_before.json" \
+                "$RUNNER_TEMP/disk_after_cleanup.json" \
+                "$RUNNER_TEMP/oci_provenance.json" \
+                "$RUNNER_TEMP/image_inspect.json" \
+                "$RUNNER_TEMP/pull_verified.json" \
+                "$RUNNER_TEMP/torch_probe.json" || true
