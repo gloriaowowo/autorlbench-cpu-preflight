@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      EXPECTED_PUBLIC_REPO: gloriaowowo/autorlbench-cpu-preflight
       EXPECTED_IMAGE_REF: verlai/verl:app-verl0.4-vllm0.8.5-mcore0.12.2-te2.2@sha256:8550dd839d858b0b8097fe3d3fe5b8ee0b8906469f60c7a6cd55e1d572d070ff
       MIN_DOCKER_AVAIL_BYTES: "102005473280"
       MIN_POST_PULL_GIB: "15.0"
@@ -47,24 +48,59 @@ jobs:
             exit 1
           fi
           python3 - <<'PY'
-          import json, os, subprocess, urllib.request
-          repo = os.environ["GITHUB_REPOSITORY"]
-          req = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}",
-              headers={"Accept": "application/vnd.github+json", "User-Agent": "benchmarl-native26-timing/1.0"},
-          )
-          with urllib.request.urlopen(req, timeout=20) as resp:
-              if resp.status != 200:
-                  raise SystemExit(f"FAIL: unauthenticated repo check returned HTTP {resp.status}")
-              meta = json.loads(resp.read().decode("utf-8"))
-          if meta.get("private") is not False or meta.get("visibility") != "public":
-              raise SystemExit(f"FAIL: repository must be public ({meta.get('private')!r}, {meta.get('visibility')!r})")
+          import json, os, subprocess
+
+          def verify_public_repo_from_event(env):
+              expected_repo = env.get("EXPECTED_PUBLIC_REPO", "")
+              if expected_repo != "gloriaowowo/autorlbench-cpu-preflight":
+                  raise SystemExit(f"FAIL: unexpected EXPECTED_PUBLIC_REPO ({expected_repo!r})")
+              event_name = env.get("GITHUB_EVENT_NAME", "")
+              if event_name != "workflow_dispatch":
+                  raise SystemExit(f"FAIL: event must be 'workflow_dispatch' (got {event_name!r})")
+              repo = env.get("GITHUB_REPOSITORY", "")
+              if repo != expected_repo:
+                  raise SystemExit(f"FAIL: GITHUB_REPOSITORY mismatch ({repo!r} != {expected_repo!r})")
+              event_path = env.get("GITHUB_EVENT_PATH", "")
+              if not event_path or not os.path.isfile(event_path):
+                  raise SystemExit(f"FAIL: missing or unreadable GITHUB_EVENT_PATH ({event_path!r})")
+              try:
+                  with open(event_path, "r", encoding="utf-8") as ef:
+                      payload = json.load(ef)
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"FAIL: invalid JSON in GITHUB_EVENT_PATH: {exc}")
+              if not isinstance(payload, dict):
+                  raise SystemExit("FAIL: GITHUB_EVENT_PATH root must be a JSON object")
+              repo_meta = payload.get("repository")
+              if not isinstance(repo_meta, dict):
+                  raise SystemExit("FAIL: GITHUB_EVENT_PATH missing repository object")
+              full_name = repo_meta.get("full_name")
+              if full_name != repo or full_name != expected_repo:
+                  raise SystemExit(f"FAIL: event repository.full_name mismatch ({full_name!r} != {expected_repo!r})")
+              private_flag = repo_meta.get("private")
+              if private_flag is not False:
+                  raise SystemExit(f"FAIL: repository.private must be strictly False (got {private_flag!r})")
+              vis_field = repo_meta.get("visibility")
+              if vis_field is not None and vis_field != "public":
+                  raise SystemExit(f"FAIL: repository.visibility must be 'public' when present (got {vis_field!r})")
+              return {
+                  "repo": repo,
+                  "event_name": event_name,
+                  "repo_private": False,
+                  "visibility": "public",
+                  "event_visibility_field": vis_field,
+                  "public_repo_verification_source": "github_event_payload",
+              }
+
+          verified = verify_public_repo_from_event(os.environ)
           docker_root = subprocess.check_output(["docker", "info", "--format", "{{.DockerRootDir}}"], text=True).strip() or "/var/lib/docker"
           df_before = int(subprocess.check_output(["sudo", "df", "-B1", "--output=avail", docker_root], text=True).strip().splitlines()[-1])
           with open("/proc/meminfo", "r", encoding="utf-8") as mf:
               mem_total = next(int(ln.split()[1]) * 1024 for ln in mf if ln.startswith("MemTotal:"))
           out = {
-              "repo": repo, "sha": os.environ["GITHUB_SHA"], "visibility": meta["visibility"],
+              "repo": verified["repo"], "sha": os.environ["GITHUB_SHA"], "visibility": verified["visibility"],
+              "event_name": verified["event_name"], "repo_private": verified["repo_private"],
+              "event_visibility_field": verified["event_visibility_field"],
+              "public_repo_verification_source": verified["public_repo_verification_source"],
               "runner_os": os.environ["RUNNER_OS"], "runner_arch": os.uname().machine,
               "host_cpus": int(subprocess.check_output(["nproc"], text=True).strip()),
               "host_mem_total_bytes": mem_total, "docker_root": docker_root,
