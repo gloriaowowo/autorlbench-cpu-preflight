@@ -5,6 +5,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--arm", choices=["shipped", "control"], required=True)
 p.add_argument("--seed", type=int, required=True)
 p.add_argument("--timesteps", type=int, default=20000)
+p.add_argument("--env", default="Pendulum-v1")
 p.add_argument("--out", required=True)
 args = p.parse_args()
 
@@ -25,8 +26,8 @@ from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 
 config = (
     TQCConfig()
-    .environment("Pendulum-v1")
-    .env_runners(num_env_runners=2, num_envs_per_env_runner=8)
+    .environment(args.env)
+    .env_runners(num_env_runners=0, num_envs_per_env_runner=1)
     .learners(num_learners=0, num_gpus_per_learner=0)
     .training(
         initial_alpha=1.001,
@@ -49,7 +50,7 @@ config = (
         head_fcnet_kernel_initializer_kwargs={"gain": 0.01},
         fusionnet_hiddens=[256, 256, 256], fusionnet_activation="relu",
     ))
-    .reporting(metrics_num_episodes_for_smoothing=5)
+    .reporting(metrics_num_episodes_for_smoothing=5, min_sample_timesteps_per_iteration=1000)
     .debugging(seed=args.seed)
 )
 
@@ -82,10 +83,10 @@ with open(args.out, "w") as fh:
         row["_iter"], row["_wall_s"] = it, round(time.time() - t0, 1)
         fh.write(json.dumps(row) + "\n"); fh.flush()
         steps = r.get("num_env_steps_sampled_lifetime", 0)
-        if it % 10 == 1:
+        if it % 5 == 1:
             keys = [k for k in row if k.endswith(("episode_return_mean", "qf_mean", "qf_max", "qf_loss", "alpha_value", "critic_loss", "policy_loss", "actor_loss"))]
             print(it, steps, {k: row[k] for k in keys}, row["_wall_s"], flush=True)
-        if steps >= args.timesteps or time.time() - t0 > 45 * 60:
+        if steps >= args.timesteps or time.time() - t0 > 80 * 60:
             break
 print("done", it, steps, round(time.time() - t0, 1))
 algo.stop()

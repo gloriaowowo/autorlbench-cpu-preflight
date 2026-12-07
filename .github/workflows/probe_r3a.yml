@@ -1,11 +1,7 @@
 name: Probe r3a
 
 on:
-  workflow_dispatch:
-    inputs:
-      timesteps:
-        description: env steps per run
-        default: "20000"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -13,12 +9,15 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
         arm: [shipped, control]
         seed: [0, 1, 2]
+        task:
+          - {env: Pendulum-v1, steps: 20000}
+          - {env: Hopper-v5, steps: 100000}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,15 +27,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install "ray[rllib]==2.57.2" "gymnasium[classic-control]"
+          pip install "ray[rllib]==2.57.2" "gymnasium[classic-control,mujoco]"
           pip freeze > freeze.txt
           nproc; free -g
       - name: Train
-        run: python probe_r3a/run.py --arm ${{ matrix.arm }} --seed ${{ matrix.seed }} --timesteps ${{ inputs.timesteps }} --out out/${{ matrix.arm }}_s${{ matrix.seed }}.jsonl
+        run: python probe_r3a/run.py --arm ${{ matrix.arm }} --seed ${{ matrix.seed }} --env ${{ matrix.task.env }} --timesteps ${{ matrix.task.steps }} --out out/${{ matrix.task.env }}_${{ matrix.arm }}_s${{ matrix.seed }}.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: r3a-${{ matrix.arm }}-s${{ matrix.seed }}
+          name: r3a-${{ matrix.task.env }}-${{ matrix.arm }}-s${{ matrix.seed }}
           path: |
             out/
             freeze.txt
