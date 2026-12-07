@@ -1,0 +1,372 @@
+name: BenchMARL Native Torch 2.6 Fixed-Only Full 3M Run
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarl-native26-full3m-fixed
+  cancel-in-progress: false
+
+jobs:
+  benchmarl_native26_full3m_fixed:
+    name: Fixed-Only Native Torch 2.6 Full 3.0M Run (Seed 1, 500 Iters)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 270
+    env:
+      EXPECTED_PUBLIC_REPO: gloriaowowo/autorlbench-cpu-preflight
+      EXPECTED_IMAGE_REF: verlai/verl:app-verl0.4-vllm0.8.5-mcore0.12.2-te2.2@sha256:8550dd839d858b0b8097fe3d3fe5b8ee0b8906469f60c7a6cd55e1d572d070ff
+      MIN_DOCKER_AVAIL_BYTES: "102005473280"
+      MIN_POST_PULL_GIB: "15.0"
+      PULL_TIMEOUT_S: "1200"
+      PREPARE_TIMEOUT_S: "300"
+      RUN_TIMEOUT_S: "13800"
+      RAW_BUNDLE_MAX_BYTES: "10485760"
+      RAW_BUNDLE_CHUNK_CHARS: "3072"
+      PREPARE_CONTAINER: benchmarl-native26-full3m-prepare
+      RUN_CONTAINER: benchmarl-native26-full3m-fixed
+      SHA256_DEPS_MANIFEST: "78e03c3d91b4a77c3b2100e94f4a5c80564fa49c5f10a082fe40ed232a06cfc4"
+      SHA256_OCI_VERIFY: "231cc40e1432b1f281203bc2b4eb7bf3a5f197af00457b20d697a113434c7763"
+      SHA256_PREPARE: "f77f8209887b33c928e4b2f65203d4124298978cfad75539c1b2f8798df8a7bb"
+      SHA256_RUNNER: "af08038e426b783438c111c0aa3e025e4756d991d903ca1f46a7335aee01c9e6"
+
+    steps:
+      - name: Verify public repo and standard GitHub-hosted Linux x64 CPU runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] || [ "${RUNNER_OS:-}" != "Linux" ]; then
+            echo "FAIL: must run exclusively on an ephemeral GitHub-hosted Linux runner" >&2
+            exit 1
+          fi
+          if [ "$(uname -m)" != "x86_64" ] || [ ! -d /home/runner ]; then
+            echo "FAIL: expected x86_64 runner with /home/runner" >&2
+            exit 1
+          fi
+          if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+            echo "FAIL: unexpected GPU detected on CPU-only runner" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def verify_public_repo_from_event(env):
+              expected_repo = env.get("EXPECTED_PUBLIC_REPO", "")
+              if expected_repo != "gloriaowowo/autorlbench-cpu-preflight":
+                  raise SystemExit(f"FAIL: unexpected EXPECTED_PUBLIC_REPO ({expected_repo!r})")
+              event_name = env.get("GITHUB_EVENT_NAME", "")
+              if event_name != "workflow_dispatch":
+                  raise SystemExit(f"FAIL: event must be 'workflow_dispatch' (got {event_name!r})")
+              repo = env.get("GITHUB_REPOSITORY", "")
+              if repo != expected_repo:
+                  raise SystemExit(f"FAIL: GITHUB_REPOSITORY mismatch ({repo!r} != {expected_repo!r})")
+              event_path = env.get("GITHUB_EVENT_PATH", "")
+              if not event_path or not os.path.isfile(event_path):
+                  raise SystemExit(f"FAIL: missing or unreadable GITHUB_EVENT_PATH ({event_path!r})")
+              try:
+                  with open(event_path, "r", encoding="utf-8") as ef:
+                      payload = json.load(ef)
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"FAIL: invalid JSON in GITHUB_EVENT_PATH: {exc}")
+              if not isinstance(payload, dict):
+                  raise SystemExit("FAIL: GITHUB_EVENT_PATH root must be a JSON object")
+              repo_meta = payload.get("repository")
+              if not isinstance(repo_meta, dict):
+                  raise SystemExit("FAIL: GITHUB_EVENT_PATH missing repository object")
+              full_name = repo_meta.get("full_name")
+              if full_name != repo or full_name != expected_repo:
+                  raise SystemExit(f"FAIL: event repository.full_name mismatch ({full_name!r} != {expected_repo!r})")
+              private_flag = repo_meta.get("private")
+              if private_flag is not False:
+                  raise SystemExit(f"FAIL: repository.private must be strictly False (got {private_flag!r})")
+              vis_field = repo_meta.get("visibility")
+              if vis_field is not None and vis_field != "public":
+                  raise SystemExit(f"FAIL: repository.visibility must be 'public' when present (got {vis_field!r})")
+              return {
+                  "repo": repo,
+                  "event_name": event_name,
+                  "repo_private": False,
+                  "visibility": "public",
+                  "event_visibility_field": vis_field,
+                  "public_repo_verification_source": "github_event_payload",
+              }
+
+          verified = verify_public_repo_from_event(os.environ)
+          docker_root = subprocess.check_output(["docker", "info", "--format", "{{.DockerRootDir}}"], text=True).strip() or "/var/lib/docker"
+          df_before = int(subprocess.check_output(["sudo", "df", "-B1", "--output=avail", docker_root], text=True).strip().splitlines()[-1])
+          with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+              mem_total = next(int(ln.split()[1]) * 1024 for ln in mf if ln.startswith("MemTotal:"))
+          out = {
+              "repo": verified["repo"], "sha": os.environ["GITHUB_SHA"], "visibility": verified["visibility"],
+              "event_name": verified["event_name"], "repo_private": verified["repo_private"],
+              "event_visibility_field": verified["event_visibility_field"],
+              "public_repo_verification_source": verified["public_repo_verification_source"],
+              "runner_os": os.environ["RUNNER_OS"], "runner_arch": os.uname().machine,
+              "host_cpus": int(subprocess.check_output(["nproc"], text=True).strip()),
+              "host_mem_total_bytes": mem_total, "docker_root": docker_root,
+              "docker_server_version": subprocess.check_output(["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip(),
+              "docker_driver": subprocess.check_output(["docker", "info", "--format", "{{.Driver}}"], text=True).strip(),
+              "docker_avail_before_cleanup_bytes": df_before,
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "host_before.json"), "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2, sort_keys=True)
+          print(json.dumps(out, indent=2, sort_keys=True))
+          PY
+
+      - name: Reclaim ephemeral runner disk via hardcoded SDK allowlist and enforce >=95 GiB gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] || [ "${RUNNER_OS:-}" != "Linux" ] || [ ! -d /home/runner ]; then
+            echo "FAIL: refusing SDK cleanup outside ephemeral GitHub-hosted Linux runner" >&2
+            exit 1
+          fi
+          T0=$(date +%s)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost
+          CLEANUP_S=$(( $(date +%s) - T0 ))
+          DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
+          AVAIL_BYTES=$(sudo df -B1 --output=avail "$DOCKER_ROOT" | tail -n 1 | tr -d '[:space:]')
+          python3 - "$CLEANUP_S" "$DOCKER_ROOT" "$AVAIL_BYTES" "$MIN_DOCKER_AVAIL_BYTES" <<'PY'
+          import json, os, sys
+          cleanup_s, docker_root, avail, min_req = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+          rec = {
+              "cleanup_elapsed_s": cleanup_s, "docker_root": docker_root,
+              "docker_avail_after_cleanup_bytes": avail, "docker_avail_after_cleanup_gib": round(avail / (1024**3), 3),
+              "min_required_bytes": min_req, "min_required_gib": round(min_req / (1024**3), 3),
+              "disk_gate_pass": avail >= min_req,
+          }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "disk_after_cleanup.json"), "w", encoding="utf-8") as f:
+              json.dump(rec, f, indent=2, sort_keys=True)
+          print(json.dumps(rec, indent=2, sort_keys=True))
+          if avail < min_req:
+              raise SystemExit(f"FAIL: insufficient Docker headroom ({avail} < {min_req} bytes)")
+          PY
+
+      - name: Fetch and SHA-256 verify pinned public helper scripts from current commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, urllib.request
+          from pathlib import Path
+          dest = Path(os.environ["RUNNER_TEMP"]) / "benchmarl_scripts"
+          dest.mkdir(parents=True, exist_ok=True)
+          base = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{os.environ['GITHUB_SHA']}/benchmarl_native26_full3m_fixed"
+          pinned = {
+              "deps_manifest.json": os.environ["SHA256_DEPS_MANIFEST"],
+              "oci_verify_dockerhub.py": os.environ["SHA256_OCI_VERIFY"],
+              "prepare_benchmarl_pysite.py": os.environ["SHA256_PREPARE"],
+              "run_benchmarl_fixed_full3m.py": os.environ["SHA256_RUNNER"],
+          }
+          for name, exp_sha in pinned.items():
+              req = urllib.request.Request(f"{base}/{name}", headers={"User-Agent": "benchmarl-native26-full3m-fixed/1.0"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  if resp.status != 200:
+                      raise SystemExit(f"FAIL: HTTP {resp.status} fetching {name}")
+                  data = resp.read(524288)
+              got_sha = hashlib.sha256(data).hexdigest()
+              if got_sha != exp_sha:
+                  raise SystemExit(f"FAIL: SHA-256 mismatch for {name}: {got_sha} != {exp_sha}")
+              out_p = dest / name
+              out_p.write_bytes(data)
+              os.chmod(out_p, 0o644)
+              print(f"VERIFIED {name} ({len(data)}B, sha256={got_sha})")
+          PY
+
+      - name: Verify Docker Hub OCI chain, bounded pull (<=1200s), and post-pull >=15 GiB gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCRIPTS="$RUNNER_TEMP/benchmarl_scripts"
+          python3 "$SCRIPTS/oci_verify_dockerhub.py" \
+            --manifest "$SCRIPTS/deps_manifest.json" \
+            --mode remote \
+            --out "$RUNNER_TEMP/oci_remote.json"
+          T0=$(date +%s)
+          timeout --signal=TERM --kill-after=30 "$PULL_TIMEOUT_S" \
+            docker pull --platform linux/amd64 "$EXPECTED_IMAGE_REF"
+          PULL_S=$(( $(date +%s) - T0 ))
+          echo "$PULL_S" > "$RUNNER_TEMP/pull_elapsed_s.txt"
+          python3 "$SCRIPTS/oci_verify_dockerhub.py" \
+            --manifest "$SCRIPTS/deps_manifest.json" \
+            --mode pulled \
+            --remote-json "$RUNNER_TEMP/oci_remote.json" \
+            --min-post-pull-gib "$MIN_POST_PULL_GIB" \
+            --out "$RUNNER_TEMP/oci_pulled.json"
+
+      - name: Online prepare stage (pinned PyPI whitelist + BenchMARL minimal 2-line coupled fix ONLY)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+          timeout --signal=TERM --kill-after=15 "$PREPARE_TIMEOUT_S" \
+            docker run --rm \
+              --name "$PREPARE_CONTAINER" \
+              --platform linux/amd64 \
+              --cpus=4 \
+              --memory=4g \
+              -e PYTHONDONTWRITEBYTECODE=1 \
+              -v "$RUNNER_TEMP/benchmarl_scripts:/scripts:ro" \
+              -v "$RUNNER_TEMP/work:/work:rw" \
+              --entrypoint python3 \
+              "$EXPECTED_IMAGE_REF" \
+              /scripts/prepare_benchmarl_pysite.py \
+              --manifest /scripts/deps_manifest.json \
+              --work-dir /work \
+              --report-out /work/prepare_report.json
+
+      - name: Offline (--network=none) fixed-only native Torch 2.6 full 3.0M run (seed=1, <=230 min, 4 CPU / 6 GiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          set +e
+          timeout --signal=TERM --kill-after=30 "$RUN_TIMEOUT_S" \
+            docker run --rm \
+              --name "$RUN_CONTAINER" \
+              --platform linux/amd64 \
+              --network=none \
+              --cpus=4 \
+              --memory=6g \
+              -e PYTHONDONTWRITEBYTECODE=1 \
+              -e CUDA_VISIBLE_DEVICES="" \
+              -e OMP_NUM_THREADS=4 \
+              -e MKL_NUM_THREADS=4 \
+              -e OPENBLAS_NUM_THREADS=4 \
+              -e NUMEXPR_NUM_THREADS=4 \
+              -e TORCH_NUM_THREADS=4 \
+              -e HOME=/out \
+              -e XDG_CACHE_HOME=/out/.cache \
+              -v "$RUNNER_TEMP/benchmarl_scripts:/scripts:ro" \
+              -v "$RUNNER_TEMP/work:/work:ro" \
+              -v "$RUNNER_TEMP/out:/out:rw" \
+              --entrypoint python3 \
+              "$EXPECTED_IMAGE_REF" \
+              /scripts/run_benchmarl_fixed_full3m.py \
+              --manifest /scripts/deps_manifest.json \
+              --work-dir /work \
+              --out-dir /out \
+              --max-frames 3000000 \
+              --seed 1 \
+              --rss-cap-mib 6144 \
+              --heartbeat-every 10 \
+              --raw-bundle-max-bytes "$RAW_BUNDLE_MAX_BYTES" \
+              --raw-bundle-chunk-chars "$RAW_BUNDLE_CHUNK_CHARS"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
+            timeout 20 docker rm -f "$RUN_CONTAINER" >/dev/null 2>&1 || true
+          fi
+          RUN_WALL_S=$(( $(date +%s) - T0 ))
+          python3 - "$RC" "$RUN_WALL_S" <<'PY'
+          import datetime, hashlib, json, os, sys
+          from pathlib import Path
+
+          rc, run_wall_s = int(sys.argv[1]), int(sys.argv[2])
+          sys.dont_write_bytecode = True
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          scripts_dir = tmp / "benchmarl_scripts"
+          sys.path.insert(0, str(scripts_dir))
+          from run_benchmarl_fixed_full3m import format_raw_bundle_log_chunks
+
+          max_bundle_bytes = int(os.environ["RAW_BUNDLE_MAX_BYTES"])
+          chunk_chars = int(os.environ["RAW_BUNDLE_CHUNK_CHARS"])
+
+          oci_rem = json.loads((tmp / "oci_remote.json").read_text(encoding="utf-8"))
+          oci_rem.pop("diff_ids", None)
+          res_p = tmp / "out" / "full3m_result.json"
+          if res_p.is_file():
+              full3m_res = json.loads(res_p.read_text(encoding="utf-8"))
+          else:
+              full3m_res = {
+                  "status": "FAIL_CONTAINER_TIMEOUT" if rc in (124, 137) else "FAIL_INFRA_NO_RESULT",
+                  "passed": False,
+                  "integrity_passed": False,
+                  "health_gates_passed": False,
+                  "error": "full3m_result.json not produced",
+                  "container_rc": rc,
+              }
+
+          bundle_p = tmp / "out" / "raw_artifacts_bundle.tar.gz"
+          meta_p = tmp / "out" / "raw_artifacts_bundle_meta.json"
+          raw_bundle_lines = []
+          raw_bundle_emitted = False
+          raw_bundle_emit_error = None
+          if bundle_p.is_file() and meta_p.is_file():
+              try:
+                  bundle_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                  bundle_bytes = bundle_p.read_bytes()
+                  if len(bundle_bytes) > max_bundle_bytes:
+                      raise RuntimeError(f"Raw bundle size {len(bundle_bytes)} exceeds cap {max_bundle_bytes}")
+                  got_sha = hashlib.sha256(bundle_bytes).hexdigest()
+                  if got_sha != bundle_meta.get("compressed_sha256") or len(bundle_bytes) != int(bundle_meta.get("compressed_bytes", -1)):
+                      raise RuntimeError("Raw bundle SHA-256/size mismatch vs metadata")
+                  raw_bundle_lines = format_raw_bundle_log_chunks(bundle_bytes, bundle_meta, chunk_chars=chunk_chars)
+                  raw_bundle_emitted = True
+              except Exception as exc:
+                  raw_bundle_emit_error = f"{type(exc).__name__}: {exc}"
+          else:
+              raw_bundle_emit_error = "raw_artifacts_bundle.tar.gz or metadata missing"
+
+          receipt = {
+              "schema_version": "benchmarl_native26_full3m_workflow_receipt_v1",
+              "completed_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "container_rc": rc,
+              "run_step_wall_s": run_wall_s,
+              "pull_elapsed_s": int((tmp / "pull_elapsed_s.txt").read_text(encoding="utf-8").strip()),
+              "raw_bundle_emitted_to_logs": raw_bundle_emitted,
+              "raw_bundle_emit_error": raw_bundle_emit_error,
+              "host": json.loads((tmp / "host_before.json").read_text(encoding="utf-8")),
+              "disk_cleanup": json.loads((tmp / "disk_after_cleanup.json").read_text(encoding="utf-8")),
+              "oci_remote": oci_rem,
+              "oci_pulled": json.loads((tmp / "oci_pulled.json").read_text(encoding="utf-8")),
+              "prepare": json.loads((tmp / "work" / "prepare_report.json").read_text(encoding="utf-8")),
+              "full3m": full3m_res,
+          }
+          payload = json.dumps(receipt, indent=2, sort_keys=True)
+          print("=== BENCHMARL_NATIVE26_FULL3M_RECEIPT_BEGIN ===", flush=True)
+          print(payload, flush=True)
+          print("=== BENCHMARL_NATIVE26_FULL3M_RECEIPT_END ===", flush=True)
+
+          # Emit bounded compressed/base64 raw native artifacts ONLY to stdout logs (NEVER to GITHUB_STEP_SUMMARY)
+          if raw_bundle_emitted:
+              for ln in raw_bundle_lines:
+                  print(ln, flush=True)
+
+          # Write compact (<1 MiB) health + provenance receipt to GITHUB_STEP_SUMMARY
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              summary_doc = "### BenchMARL Native Torch 2.6 Fixed-Only Full 3.0M Receipt\n\n```json\n" + payload + "\n```\n"
+              if len(summary_doc.encode("utf-8")) >= 1_048_576:
+                  compact_receipt = json.loads(payload)
+                  if isinstance(compact_receipt.get("full3m"), dict):
+                      compact_receipt["full3m"].pop("periodic_iter_records", None)
+                      compact_receipt["full3m"]["summary_note"] = "periodic_iter_records omitted from step summary to stay <1 MiB; present in stdout receipt"
+                  summary_doc = "### BenchMARL Native Torch 2.6 Fixed-Only Full 3.0M Receipt (Compact)\n\n```json\n" + json.dumps(compact_receipt, indent=2, sort_keys=True) + "\n```\n"
+              if len(summary_doc.encode("utf-8")) >= 1_048_576:
+                  raise SystemExit("FAIL: GITHUB_STEP_SUMMARY receipt unexpectedly exceeded 1 MiB cap")
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write(summary_doc)
+
+          if rc != 0 or not full3m_res.get("passed", False) or not raw_bundle_emitted:
+              raise SystemExit(rc if rc != 0 else 1)
+          PY
+
+      - name: Cleanup ephemeral containers
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          timeout 20 docker rm -f "$PREPARE_CONTAINER" "$RUN_CONTAINER" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/host_before.json" "$RUNNER_TEMP/disk_after_cleanup.json" \
+                "$RUNNER_TEMP/oci_remote.json" "$RUNNER_TEMP/oci_pulled.json" "$RUNNER_TEMP/pull_elapsed_s.txt" || true
