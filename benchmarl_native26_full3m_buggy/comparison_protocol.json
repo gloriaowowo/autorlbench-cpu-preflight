@@ -1,0 +1,47 @@
+{
+  "schema_version": "benchmarl192_matched_buggy_pilot_protocol_v1",
+  "frozen_utc": "2026-12-07T05:31:42.199181+00:00",
+  "freeze_stage": "before_any_matched_buggy_execution",
+  "primary": {
+    "fixed_final_5_eval_mean": "65.2859828",
+    "gap_min_inclusive": "15",
+    "buggy_max_exclusive": "55"
+  },
+  "decision_rule": "Integrity must pass. Fixed final-five minus buggy final-five >=15 AND buggy final-five <55 => LARGE_GAP_PILOT_ONLY; all other valid outcomes => INCONCLUSIVE_CURRENT_RECIPE_NULL. Integrity failure is not a scientific result.",
+  "metric_arithmetic": "Decimal over six-decimal native checkpoint means; do not round the final-five mean before comparison.",
+  "secondary": [
+    "trapezoidal return AUC over all26 checkpoints, frame interval6000..3000000; also report normalized AUC",
+    "first actual checkpoint mean>=50; null means not reached",
+    "count of evaluation episodes shorter than100 steps out of260"
+  ],
+  "posthoc_retuning_allowed": false,
+  "qualification_claim_allowed": false,
+  "paired_randomness": false,
+  "contrast": "minimal two-line fixed extraction versus exact unmodified upstream masac.py; not full PR192",
+  "fixed_reference": {
+    "gha_run_id": "47733466137",
+    "gha_run_attempt": "unavailable_in_fixed_receipt",
+    "public_commit": "8936d9ac52e29a4d1fb7b5f9f61dc798ebfb7d1a",
+    "receipt_sha256": "7530c27fee172769b04fa5dd793647f7319a088f62bb140439211b66ac6ac8e4",
+    "raw_bundle_sha256": "b4ad6fce081bc616c43c75a59c6cc7fc1368cac7e38ee19c28a4b34fc8f8498a",
+    "workflow_sha256": "75afd723f2b3d5a3d447e117d479ba507e202a2745c53e3f169c71bbe0c841cc",
+    "runner_sha256": "af08038e426b783438c111c0aa3e025e4756d991d903ca1f46a7335aee01c9e6",
+    "initial_sha256": {
+      "policy": "06e7e43c28bd07d2d26a0f44ccb642df43cb0cc1c7c65c093b2af5c729ee1136",
+      "loss": "c99bcc1d320a72194421eef243252d1a336be8d64a6a2512de9b1afeddc30e15"
+    },
+    "cpu_model": "unavailable_in_fixed_receipt",
+    "numpy_version": "unavailable_in_fixed_receipt",
+    "helper_VERIFIED_log_lines": "not_in_raw_recovered_bundle; still_requires_archival_from_original_GHA_log"
+  },
+  "seed_policy": {
+    "seed": 1,
+    "stage0_seed": 0,
+    "stage0_purpose": "four-iteration timing-only probe",
+    "retirement_reason": "The supplied artifacts do not document why seed0 was retired. This package matches already-completed fixed seed1; it does not claim documented absence of seed shopping.",
+    "divergence": "9-versus36 critic width consumes different initialization draws; same seed is not paired trajectories/replay randomness."
+  },
+  "replication_before_claim": "Require independently reviewed fixed repeat or additional frozen seed pairs before causal or submission claims; no replication dispatched by this package.",
+  "fixed_health_gates_are_buggy_data_only": true,
+  "integrity_and_resource_limits_unchanged": true
+}
