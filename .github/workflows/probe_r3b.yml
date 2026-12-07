@@ -1,0 +1,50 @@
+name: Probe r3b
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [0, 1, 2]
+        case:
+          - {name: ppo_lstm-shipped, script: pendulumnovel_ppo_lstm.py, ver: "2.1.1", patch: ""}
+          - {name: ppo_lstm-control, script: pendulumnovel_ppo_lstm.py, ver: "2.1.2", patch: ""}
+          - {name: sac_lstm-shipped, script: pendulumnovel_sac_lstm.py, ver: "2.1.1", patch: ""}
+          - {name: sac_lstm-control, script: pendulumnovel_sac_lstm.py, ver: "2.1.2", patch: ""}
+          - {name: trpo-shipped, script: pendulum_trpo.py, ver: "2.1.0", patch: ""}
+          - {name: trpo-control, script: pendulum_trpo.py, ver: "2.1.0", patch: "patch_kl.py"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install "skrl==${{ matrix.case.ver }}" "gymnasium[classic-control]" tensorboard
+          pip freeze > freeze.txt
+      - name: Patch
+        if: matrix.case.patch != ''
+        run: python probe_r3b/${{ matrix.case.patch }}
+      - name: Train
+        run: |
+          mkdir -p work && cd work
+          python ../probe_r3b/${{ matrix.case.script }} --headless --seed ${{ matrix.seed }} 2>&1 | tail -n 40
+          python ../probe_r3b/tb2csv.py runs ../scalars.csv
+          wc -l ../scalars.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r3b-${{ matrix.case.name }}-s${{ matrix.seed }}
+          path: |
+            scalars.csv
+            freeze.txt
