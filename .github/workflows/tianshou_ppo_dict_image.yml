@@ -1,0 +1,137 @@
+name: Tianshou PPO Dict-observation run inside the shared image (buggy vs minimal fix)
+
+on:
+  push:
+    branches:
+      - "image/tianshou-ppo-dict*"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: FetchReachDense-v4 / ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [buggy, fixed]
+    env:
+      IMAGE_REF: ghcr.io/yhyayi/autorlbench:vllm0.11-torch2.8-cu128@sha256:6f7c302c0161a6c32d978faade165c86c153575baf028e729d7eebe44c06f683
+      IMAGE_STACK: vllm0.11.0-torch2.8.0-flashattn2.8.3-cu128-py3.12
+      TASK: FetchReachDense-v4
+      TIANSHOU_SHA: 628b8d3ddfd4a8323237f960392e22ece9c26337
+      BUGGY_SUBPROC_SHA256: 36c4dafd4750a2a7728a28d668affb9ba334bdc04a6d93a807dde13d83a7696e
+      FIXED_SUBPROC_SHA256: 3af80951eb634424da452903bd5a0b75d164b97de96c40712c1f689ff29b41f3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner facts and disk space
+        run: |
+          set -euo pipefail
+          uname -a; nproc; free -g
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h / /mnt || true
+          docker info --format '{{.DockerRootDir}}'
+
+      - name: Pull the digest-pinned shared image
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          echo "pull_seconds=$(( $(date +%s) - T0 ))"
+          mkdir -p "$RUNNER_TEMP/prov"
+          docker image inspect "$IMAGE_REF" --format '{{json .RepoDigests}} {{.Id}} {{.Architecture}} {{.Size}}' | tee "$RUNNER_TEMP/prov/image_inspect.txt"
+          df -h /
+
+      - name: Build the workspace (pinned Tianshou source, selected arm, run script)
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/tianshou_src"; WS="$RUNNER_TEMP/workspace"
+          git init -q "$SRC"
+          git -C "$SRC" remote add origin https://github.com/thu-ml/tianshou.git
+          git -C "$SRC" fetch -q --depth 1 origin "$TIANSHOU_SHA"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$TIANSHOU_SHA"
+          f=tianshou/env/worker/subproc.py
+          test "$(sha256sum "$SRC/$f" | cut -d' ' -f1)" = "$BUGGY_SUBPROC_SHA256"
+          if [ "${{ matrix.arm }}" = "fixed" ]; then
+            git -C "$SRC" apply "$GITHUB_WORKSPACE/tianshou_ppo_dict_image/minimal_fix.patch"
+            test "$(sha256sum "$SRC/$f" | cut -d' ' -f1)" = "$FIXED_SUBPROC_SHA256"
+          fi
+          git -C "$SRC" status --short | tee "$RUNNER_TEMP/prov/source_status.txt"
+          git -C "$SRC" diff | tee "$RUNNER_TEMP/prov/source_diff.patch"
+          mkdir -p "$WS"
+          # tracked files of the pinned commit plus the working-tree change of the selected arm, no Git history
+          (cd "$SRC" && git ls-files -z | tar --null -T - -cf -) | tar -xf - -C "$WS"
+          cp "$GITHUB_WORKSPACE/tianshou_ppo_dict_image/train_ppo_goal.py" "$WS/train_ppo_goal.py"
+          cp "$GITHUB_WORKSPACE/tianshou_ppo_dict_image/launch.sh" "$WS/launch.sh"
+          sha256sum "$WS/$f" "$WS/train_ppo_goal.py" "$WS/launch.sh" | tee "$RUNNER_TEMP/prov/workspace_sha256.txt"
+          mkdir -p "$RUNNER_TEMP/prepared" "$RUNNER_TEMP/author"
+          cp "$GITHUB_WORKSPACE/tianshou_ppo_dict_image/prepare.sh" "$GITHUB_WORKSPACE/tianshou_ppo_dict_image/verify_arm.py" "$RUNNER_TEMP/author/"
+          chmod -R a+rwX "$WS" "$RUNNER_TEMP/prepared"
+
+      - name: Prepare stage (networked) inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 \
+            -e AUTORLBENCH_PREPARED=/prepared \
+            -v "$RUNNER_TEMP/author:/author:ro" \
+            -v "$RUNNER_TEMP/prepared:/prepared:rw" \
+            --entrypoint bash "$IMAGE_REF" /author/prepare.sh 2>&1 | tee "$RUNNER_TEMP/prov/prepare.log"
+
+      - name: Arm check (offline, no learning) inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 --network=none --shm-size=1g --cpus=4 \
+            -e CUDA_VISIBLE_DEVICES="" -e PYTHONDONTWRITEBYTECODE=1 \
+            -e PYTHONPATH=/workspace:/prepared/site \
+            -v "$RUNNER_TEMP/author:/author:ro" \
+            -v "$RUNNER_TEMP/prepared:/prepared:ro" \
+            -v "$RUNNER_TEMP/workspace:/workspace:ro" \
+            -w /tmp --entrypoint python3 "$IMAGE_REF" /author/verify_arm.py "$TASK" 2>&1 | tee "$RUNNER_TEMP/prov/arm_check.log"
+          grep -q '^ARM_CHECK ' "$RUNNER_TEMP/prov/arm_check.log"
+          if [ "${{ matrix.arm }}" = "buggy" ]; then
+            grep '^ARM_CHECK ' "$RUNNER_TEMP/prov/arm_check.log" | grep -q '"any_changed": true'
+          else
+            grep '^ARM_CHECK ' "$RUNNER_TEMP/prov/arm_check.log" | grep -q '"any_changed": false'
+          fi
+
+      - name: Training run (offline, CPU only, three seeds) inside the image
+        run: |
+          set -uo pipefail
+          T0=$(date +%s)
+          docker run --rm --platform linux/amd64 --network=none --shm-size=1g --cpus=4 \
+            -e CUDA_VISIBLE_DEVICES="" -e PYTHONDONTWRITEBYTECODE=1 \
+            -e OMP_NUM_THREADS=2 -e MKL_NUM_THREADS=2 \
+            -e PYTHONPATH=/prepared/site \
+            -v "$RUNNER_TEMP/prepared:/prepared:ro" \
+            -v "$RUNNER_TEMP/workspace:/workspace:rw" \
+            -w /workspace --entrypoint bash "$IMAGE_REF" launch.sh
+          echo "docker_exit=$? wall_seconds=$(( $(date +%s) - T0 ))" | tee "$RUNNER_TEMP/prov/run_status.txt"
+          ls -la "$RUNNER_TEMP/workspace/logs" "$RUNNER_TEMP/workspace/logs"/seed_* || true
+          cat "$RUNNER_TEMP/workspace/logs/launch.log" || true
+
+      - name: Collect evidence
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          cp -r "$RUNNER_TEMP/workspace/logs" "$OUT/logs" 2>/dev/null || true
+          cp -r "$RUNNER_TEMP/prov" "$OUT/provenance" 2>/dev/null || true
+          cp "$RUNNER_TEMP/prepared/"*.txt "$OUT/provenance/" 2>/dev/null || true
+          {
+            echo "github_run_id=$GITHUB_RUN_ID"; echo "github_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "github_sha=$GITHUB_SHA"; echo "github_ref=$GITHUB_REF"
+            echo "arm=${{ matrix.arm }}"; echo "task=$TASK"
+            echo "image_ref=$IMAGE_REF"; echo "image_stack=$IMAGE_STACK"; echo "tianshou_sha=$TIANSHOU_SHA"
+          } > "$OUT/provenance/run_identity.txt"
+          find "$OUT" -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tianshou-ppo-image-${{ matrix.arm }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 90
