@@ -1,0 +1,42 @@
+name: Probe r3a
+
+on:
+  workflow_dispatch:
+    inputs:
+      timesteps:
+        description: env steps per run
+        default: "20000"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [shipped, control]
+        seed: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install "ray[rllib]==2.57.2" "gymnasium[classic-control]"
+          pip freeze > freeze.txt
+          nproc; free -g
+      - name: Train
+        run: python probe_r3a/run.py --arm ${{ matrix.arm }} --seed ${{ matrix.seed }} --timesteps ${{ inputs.timesteps }} --out out/${{ matrix.arm }}_s${{ matrix.seed }}.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r3a-${{ matrix.arm }}-s${{ matrix.seed }}
+          path: |
+            out/
+            freeze.txt
