@@ -1,0 +1,119 @@
+name: AutoRLBench harness rerun of a packaged task, shipped and control arms across seeds
+
+on:
+  push:
+    branches:
+      - "rerun/benchmarl*"
+
+permissions:
+  contents: read
+
+jobs:
+  rerun:
+    name: ${{ matrix.arm }} / seed ${{ matrix.seed }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [shipped, per_agent_q_rows]
+        seed: [1, 2, 3, 4, 5]
+    env:
+      BENCH_REPO: gloriaowowo/AutoRLBench
+      BENCH_REF: 8eb20136d93936f0656bd8ca1689430122408036
+      TASK_PATH: tasks/algorithm/benchmarl_masac_discrete_shared_critic
+      IMAGE_REF: verlai/verl:app-verl0.4-vllm0.8.5-mcore0.12.2-te2.2@sha256:8550dd839d858b0b8097fe3d3fe5b8ee0b8906469f60c7a6cd55e1d572d070ff
+      DEFECT_FILE: workspace/benchmarl/algorithms/masac.py
+      SHIPPED_SHA256: b41c9745d5c63898f0845097ab01b1ca1917db6bd5b433afc3afada66ab41d9a
+      CONTROL_SHA256: 7b7768db574772bf2a8bb380fdcebc697c623518ab300590c63de10b5275535e
+      CONTROL_PATCH: evaluations/issue/verifier/resources/reviewer_notes/per_agent_q_rows.patch
+    steps:
+      - name: Runner facts and disk space
+        run: |
+          set -euo pipefail
+          uname -a; nproc; free -g; python3 --version
+          grep -m1 'model name' /proc/cpuinfo
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL \
+            /usr/local/.ghcup /usr/share/swift /usr/local/share/boost || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BENCH_REPO }}
+          ref: ${{ env.BENCH_REF }}
+          path: bench
+
+      - name: Packaged validator (unmodified package)
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD | tee "$RUNNER_TEMP/bench_sha.txt"
+          python3 -m autorlbench validate "$TASK_PATH" | tee "$RUNNER_TEMP/validate.json"
+
+      - name: Select arm and seed
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          f="$TASK_PATH/$DEFECT_FILE"
+          test "$(sha256sum "$f" | cut -d' ' -f1)" = "$SHIPPED_SHA256"
+          if [ "${{ matrix.arm }}" = "per_agent_q_rows" ]; then
+            patch -p1 -d "$TASK_PATH/workspace" < "$TASK_PATH/$CONTROL_PATCH"
+            test "$(sha256sum "$f" | cut -d' ' -f1)" = "$CONTROL_SHA256"
+          fi
+          python3 - "$TASK_PATH/run_spec.json" "${{ matrix.seed }}" <<'PY'
+          import json, sys
+          p, seed = sys.argv[1], sys.argv[2]
+          spec = json.load(open(p))
+          spec["env"]["SEED"] = seed
+          json.dump(spec, open(p, "w"), indent=2)
+          print(json.dumps(spec))
+          PY
+          git status --short | tee "$RUNNER_TEMP/arm_status.txt"
+          git diff | tee "$RUNNER_TEMP/arm_diff.patch"
+          sha256sum "$f" "$TASK_PATH/workspace/launch.sh" "$TASK_PATH/workspace/run_masac_balance.py" \
+            "$TASK_PATH/environment/prepare.sh" | tee "$RUNNER_TEMP/arm_sha256.txt"
+
+      - name: Pull the digest-pinned shared image
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          echo "pull_seconds=$(( $(date +%s) - T0 ))" | tee "$RUNNER_TEMP/pull_status.txt"
+          docker image inspect "$IMAGE_REF" --format '{{json .RepoDigests}} {{.Id}} {{.Architecture}} {{.Size}}' | tee "$RUNNER_TEMP/image_inspect.txt"
+          df -h /
+
+      - name: Full rerun through the harness (docker backend)
+        working-directory: bench
+        run: |
+          set -uo pipefail
+          T0=$(date +%s)
+          python3 -m autorlbench rerun "$TASK_PATH" --log-level debug
+          echo "harness_exit=$? wall_seconds=$(( $(date +%s) - T0 ))" | tee "$RUNNER_TEMP/rerun_status.txt"
+          find outputs/rerun -maxdepth 3 | head -50
+
+      - name: Collect
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          sudo chmod -R a+rX bench/outputs 2>/dev/null || true
+          for d in bench/outputs/rerun/*/*/; do
+            name=$(basename "$d"); mkdir -p "$OUT/$name"
+            for f in run.log prepare.log rerun.log command.sh report.json; do cp "$d/$f" "$OUT/$name/" 2>/dev/null || true; done
+            cp -r "$d/results" "$OUT/$name/results" 2>/dev/null || true
+          done
+          cp "$RUNNER_TEMP"/*.txt "$RUNNER_TEMP"/validate.json "$RUNNER_TEMP"/arm_diff.patch "$OUT/" 2>/dev/null || true
+          {
+            echo "github_run_id=$GITHUB_RUN_ID"; echo "github_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "bench_repo=$BENCH_REPO"; echo "bench_ref=$BENCH_REF"; echo "task_path=$TASK_PATH"
+            echo "arm=${{ matrix.arm }}"; echo "seed=${{ matrix.seed }}"; echo "image_ref=$IMAGE_REF"
+          } > "$OUT/run_identity.txt"
+          docker image ls --digests | tee "$OUT/docker_images.txt"
+          find "$OUT" -type f | sort | head -80
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rerun-${{ matrix.arm }}-seed${{ matrix.seed }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 90
